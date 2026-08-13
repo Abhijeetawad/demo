@@ -63,13 +63,50 @@ public class DriverFactory {
 
         ChromeOptions options = new ChromeOptions();
 
+        // Headless is a setting rather than the default, because a run
+        // you are watching is far easier to debug than one you are not.
+        // It matters for the long sweeps: with no window on screen, a
+        // stray click or a locked session cannot steal focus and break an
+        // interaction hours into a run.
+        String headlessSetting = ConfigReader.getProperty("headless");
+
+        boolean headless = headlessSetting != null
+                && Boolean.parseBoolean(headlessSetting.trim());
+
         // EAGER returns once the DOM is parsed rather than waiting for
         // every image, font and third party script. Several pages here
         // render charts and maps whose load event arrives long after the
         // page is usable, or not at all if one asset stalls.
         options.setPageLoadStrategy(PageLoadStrategy.EAGER);
 
-        options.addArguments("--start-maximized");
+        if (headless) {
+
+            options.addArguments("--headless=new");
+
+            // A headless Chrome has no screen to be maximised against and
+            // defaults to a narrow window. On this site a narrow viewport
+            // collapses the navigation into a hamburger and drops columns
+            // out of the tables, so tests fail on elements that are
+            // present and correct in a real browser. The size is set
+            // explicitly instead.
+            options.addArguments("--window-size=1920,1080");
+
+            // Chrome throttles timers and network work in tabs it thinks
+            // are in the background. Headless windows are never in the
+            // foreground, so without this the probe waves slow to a crawl
+            // and start reporting healthy addresses as timed out.
+            options.addArguments(
+                    "--disable-background-timer-throttling");
+            options.addArguments(
+                    "--disable-backgrounding-occluded-windows");
+            options.addArguments(
+                    "--disable-renderer-backgrounding");
+
+        } else {
+
+            options.addArguments("--start-maximized");
+        }
+
         options.addArguments("--disable-dev-shm-usage");
         options.addArguments("--disable-gpu");
         options.addArguments("--no-sandbox");
@@ -101,7 +138,12 @@ public class DriverFactory {
 
         WebDriver driver = new ChromeDriver(options);
 
-        driver.manage().window().maximize();
+        // Maximising a headless window undoes the size set above and can
+        // hand back a viewport of a few hundred pixels.
+        if (!headless) {
+
+            driver.manage().window().maximize();
+        }
 
         // NOTE - no implicit wait on purpose.
         //

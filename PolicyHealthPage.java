@@ -1,5 +1,6 @@
 package pom;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -47,6 +48,49 @@ public class PolicyHealthPage {
     }
 
     // =====================================================
+    // Probe limits
+    //
+    // These three numbers have to stay in this order:
+    //
+    //   per address  <  script deadline  <  driver timeout  <  180s
+    //
+    // The last figure is the read timeout of the HTTP client that talks
+    // to chromedriver. It is not something the script can influence, so
+    // every limit above has to fit underneath it. An earlier version
+    // asked the driver to wait 240 seconds, which the client was never
+    // going to allow, so the sweep died at the HTTP layer with a bare
+    // TimeoutException instead of reporting which addresses were slow.
+    //
+    // The script reports itself finished at the deadline, leaving the
+    // driver a margin to receive that answer before its own limit.
+    // =====================================================
+
+    /** Guards the one full stack trace printed per run. */
+    private static final java.util.concurrent.atomic.AtomicBoolean
+            FIRST_FAILURE =
+                    new java.util.concurrent.atomic.AtomicBoolean();
+
+    private static final int PER_URL_TIMEOUT_MS = 12000;
+
+    private static final int SCRIPT_DEADLINE_MS = 75000;
+
+    private static final long DRIVER_SCRIPT_TIMEOUT_MS = 110000;
+
+    /**
+     * A batch is one round trip to the browser. Sending every address at
+     * once, as the batch size in config invites, means a single stalled
+     * host costs the entire probe. Smaller calls fail smaller.
+     */
+    private static final int MAX_BATCH = 25;
+
+    /**
+     * Remembers which hosts resolve, so a host serving thousands of
+     * documents is looked up once rather than once per policy.
+     */
+    private static final Map<String, Boolean> HOST_RESOLVES =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    // =====================================================
     // Locators
     // =====================================================
 
@@ -74,11 +118,9 @@ public class PolicyHealthPage {
         public final int page;
 
         public String pdfUrl = "";
-        public String sourceLink = "";
 
         public String thumbnailStatus = "not checked";
         public String pdfStatus = "not checked";
-        public String linkStatus = "not checked";
 
         public PolicyRecord(String id, String name,
                             String thumbnail, int page) {
@@ -471,8 +513,6 @@ public class PolicyHealthPage {
 
                     record.pdfStatus = "server kept refusing requests";
 
-                    record.linkStatus = "server kept refusing requests";
-
                     return false;
                 }
             }
@@ -481,8 +521,6 @@ public class PolicyHealthPage {
 
                 record.pdfStatus = "viewer did not finish loading";
 
-                record.linkStatus = "viewer did not finish loading";
-
                 return false;
             }
 
@@ -490,16 +528,31 @@ public class PolicyHealthPage {
 
             record.pdfUrl = found.getOrDefault("pdf", "");
 
-            record.sourceLink = found.getOrDefault("link", "");
-
             return true;
 
         } catch (Exception e) {
 
-            record.pdfStatus = "viewer did not open : "
-                    + e.getClass().getSimpleName();
+            // The class name on its own is useless for diagnosis:
+            // WebDriverException covers a crashed tab, a refused
+            // connection, a detached frame and a dead session alike. The
+            // first line of the message names which, and the first full
+            // failure is printed once so there is a stack to read
+            // without having to reproduce the run.
+            String detail = e.getMessage() == null
+                    ? e.getClass().getSimpleName()
+                    : e.getMessage().split("\\R")[0].trim();
 
-            record.linkStatus = "viewer did not open";
+            if (FIRST_FAILURE.compareAndSet(false, true)) {
+
+                System.out.println();
+                System.out.println("   first failure to open a policy, "
+                        + "shown in full because every later one is "
+                        + "reported by message alone :");
+                e.printStackTrace(System.out);
+                System.out.println();
+            }
+
+            record.pdfStatus = "viewer did not open : " + detail;
 
             return false;
         }
@@ -556,38 +609,28 @@ public class PolicyHealthPage {
     }
 
     /**
-     * Reads the document address and source link from the page currently
-     * open.
+     * Reads the address of the document frame the viewer built.
      *
-     * The source link is identified by pointing at another host rather
-     * than by the word Link, which would break the moment the page is
-     * read in another language.
+     * Only the address is read. What the frame displays cannot be
+     * inspected: when the host does not resolve, the browser renders its
+     * own error page inside the frame, and that page belongs to another
+     * origin, so script in the parent page is refused access to it. The
+     * address is enough, because the address is what the failure is
+     * about.
      */
     @SuppressWarnings("unchecked")
     public Map<String, String> readRenderedViewer() {
 
         Object raw = ((JavascriptExecutor) driver).executeScript(
                 "const frame = document.getElementById('policy-pdf');"
-                        + "const host = location.hostname;"
-                        + "const external = [...document.querySelectorAll("
-                        + "  'a[href^=\"http\"]')].filter(a => {"
-                        + "    try {"
-                        + "      const u = new URL(a.getAttribute('href'));"
-                        + "      if (u.hostname === host) return false;"
-                        + "      return a.closest('.row') !== null;"
-                        + "    } catch (e) { return false; }"
-                        + "  });"
                         + "return {"
-                        + "  pdf: frame ? (frame.getAttribute('src') || '') : '',"
-                        + "  link: external.length ?"
-                        + "    external[0].getAttribute('href') : ''"
+                        + "  pdf: frame ? (frame.getAttribute('src') || '')"
+                        + "             : ''"
                         + "};");
 
         Map<String, String> found = new LinkedHashMap<>();
 
         found.put("pdf", "");
-
-        found.put("link", "");
 
         if (raw instanceof Map) {
 
@@ -597,14 +640,80 @@ public class PolicyHealthPage {
 
                 found.put("pdf", String.valueOf(values.get("pdf")));
             }
-
-            if (values.get("link") != null) {
-
-                found.put("link", String.valueOf(values.get("link")));
-            }
         }
 
         return found;
+    }
+
+    /**
+     * Reports, for each document address, whether its host resolves.
+     *
+     * This is a name lookup rather than a request through the browser,
+     * because the failure being looked for is a name that does not
+     * resolve at all. That is exactly what puts "server IP address could
+     * not be found" in the frame where the document belongs. A lookup
+     * answers it directly, in milliseconds, with no browser involved and
+     * nothing that can time out.
+     *
+     * Every policy pointing at an unreachable host fails the same way,
+     * so the answer is cached per host: one lookup covers thousands of
+     * policies.
+     */
+    public static Map<String, String> checkDocumentHosts(
+            List<String> urls) {
+
+        Map<String, String> results = new LinkedHashMap<>();
+
+        for (String url : urls) {
+
+            if (url == null || url.trim().isEmpty()) {
+
+                continue;
+            }
+
+            String address = url.trim();
+
+            String host;
+
+            try {
+
+                host = new java.net.URI(address).getHost();
+
+            } catch (Exception malformed) {
+
+                results.put(address, "the address is not valid");
+
+                continue;
+            }
+
+            if (host == null || host.isEmpty()) {
+
+                results.put(address, "the address has no host");
+
+                continue;
+            }
+
+            boolean resolves = HOST_RESOLVES.computeIfAbsent(host,
+                    name -> {
+
+                        try {
+
+                            java.net.InetAddress.getByName(name);
+
+                            return Boolean.TRUE;
+
+                        } catch (java.net.UnknownHostException unknown) {
+
+                            return Boolean.FALSE;
+                        }
+                    });
+
+            results.put(address, resolves
+                    ? "ok"
+                    : "the document host does not exist : " + host);
+        }
+
+        return results;
     }
 
     // =====================================================
@@ -619,30 +728,22 @@ public class PolicyHealthPage {
      * looks exactly like a missing file, so an over eager probe reports
      * a healthy catalogue as broken.
      */
-    @SuppressWarnings("unchecked")
     public Map<String, String> probeImages(List<String> urls,
                                            int batchSize, int concurrency) {
-
-        Map<String, String> results = new LinkedHashMap<>();
-
-        if (urls.isEmpty()) {
-
-            return results;
-        }
-
-        driver.manage().timeouts()
-                .scriptTimeout(java.time.Duration.ofSeconds(240));
 
         String script =
                 "const done = arguments[arguments.length - 1];"
                         + "const urls = arguments[0];"
                         + "const limit = arguments[1];"
+                        + "const deadline = Date.now() + arguments[2];"
                         + "const load = (u) => new Promise(res => {"
                         + "  if (!u) { res({u: u, why: 'no address'});"
                         + "            return; }"
                         + "  const img = new Image();"
-                        + "  const t = setTimeout(() => res({u: u,"
-                        + "    why: 'timed out'}), 20000);"
+                        + "  const t = setTimeout(() => {"
+                        + "    img.src = '';"
+                        + "    res({u: u, why: 'timed out'});"
+                        + "  }, " + PER_URL_TIMEOUT_MS + ");"
                         + "  img.onload = () => {"
                         + "    clearTimeout(t);"
                         + "    res({u: u, why: img.naturalWidth > 0 ? 'ok'"
@@ -657,6 +758,18 @@ public class PolicyHealthPage {
                         + "(async () => {"
                         + "  const out = [];"
                         + "  for (let i = 0; i < urls.length; i += limit) {"
+                        // Stop early rather than let the wall clock run
+                        // past what the driver is prepared to wait for.
+                        // Anything left is returned unchecked, which the
+                        // caller can retry, and is far better than losing
+                        // the whole sweep to a timeout.
+                        + "    if (Date.now() > deadline) {"
+                        + "      for (let j = i; j < urls.length; j++) {"
+                        + "        out.push({u: urls[j],"
+                        + "                  why: 'could not be checked'});"
+                        + "      }"
+                        + "      break;"
+                        + "    }"
                         + "    const wave = urls.slice(i, i + limit);"
                         + "    out.push(...await Promise.all(wave.map(load)));"
                         + "    await new Promise(r => setTimeout(r, 120));"
@@ -664,27 +777,7 @@ public class PolicyHealthPage {
                         + "  done(out);"
                         + "})();";
 
-        for (int start = 0; start < urls.size(); start += batchSize) {
-
-            List<String> batch = urls.subList(
-                    start, Math.min(start + batchSize, urls.size()));
-
-            Object raw = ((JavascriptExecutor) driver)
-                    .executeAsyncScript(script, batch, concurrency);
-
-            if (raw == null) {
-
-                continue;
-            }
-
-            for (Map<String, Object> row : (List<Map<String, Object>>) raw) {
-
-                results.put(String.valueOf(row.get("u")),
-                        String.valueOf(row.get("why")));
-            }
-        }
-
-        return results;
+        return runProbe(urls, batchSize, concurrency, script);
     }
 
     /**
@@ -695,25 +788,15 @@ public class PolicyHealthPage {
      * served from somewhere else cannot, and is reported as reachable
      * rather than working, because claiming more would be untrue.
      */
-    @SuppressWarnings("unchecked")
     public Map<String, String> probeDocuments(List<String> urls,
                                               int batchSize,
                                               int concurrency) {
-
-        Map<String, String> results = new LinkedHashMap<>();
-
-        if (urls.isEmpty()) {
-
-            return results;
-        }
-
-        driver.manage().timeouts()
-                .scriptTimeout(java.time.Duration.ofSeconds(240));
 
         String script =
                 "const done = arguments[arguments.length - 1];"
                         + "const urls = arguments[0];"
                         + "const limit = arguments[1];"
+                        + "const deadline = Date.now() + arguments[2];"
                         + "const host = location.hostname;"
                         + "const one = async (u) => {"
                         + "  if (!u) return {u: u, why: 'no address'};"
@@ -723,21 +806,46 @@ public class PolicyHealthPage {
                         + "  } catch (e) {"
                         + "    return {u: u, why: 'address is not valid'};"
                         + "  }"
+                        // A fetch with no abort signal waits on the
+                        // browser's own network timeout, which on a
+                        // stalled host is minutes. One such address in a
+                        // wave held up every wave behind it and took the
+                        // whole sweep down. The controller puts a firm
+                        // ceiling on each address instead.
+                        + "  const controller = new AbortController();"
+                        + "  const t = setTimeout(() => controller.abort(),"
+                        + "                       " + PER_URL_TIMEOUT_MS + ");"
                         + "  try {"
                         + "    if (sameOrigin) {"
-                        + "      const r = await fetch(u, {method: 'HEAD'});"
+                        + "      const r = await fetch(u, {method: 'HEAD',"
+                        + "                    signal: controller.signal});"
                         + "      return {u: u, why: r.ok ? 'ok'"
                         + "              : ('server said ' + r.status)};"
                         + "    }"
-                        + "    await fetch(u, {mode: 'no-cors'});"
+                        + "    await fetch(u, {mode: 'no-cors',"
+                        + "                    signal: controller.signal});"
                         + "    return {u: u, why: 'reachable'};"
                         + "  } catch (e) {"
-                        + "    return {u: u, why: 'host could not be reached'};"
+                        // An abort is a slow host, not a dead one, and
+                        // saying so keeps a working but sluggish document
+                        // out of the broken column.
+                        + "    return {u: u, why: e && e.name === 'AbortError'"
+                        + "            ? 'timed out'"
+                        + "            : 'host could not be reached'};"
+                        + "  } finally {"
+                        + "    clearTimeout(t);"
                         + "  }"
                         + "};"
                         + "(async () => {"
                         + "  const out = [];"
                         + "  for (let i = 0; i < urls.length; i += limit) {"
+                        + "    if (Date.now() > deadline) {"
+                        + "      for (let j = i; j < urls.length; j++) {"
+                        + "        out.push({u: urls[j],"
+                        + "                  why: 'could not be checked'});"
+                        + "      }"
+                        + "      break;"
+                        + "    }"
                         + "    const wave = urls.slice(i, i + limit);"
                         + "    out.push(...await Promise.all(wave.map(one)));"
                         + "    await new Promise(r => setTimeout(r, 150));"
@@ -745,26 +853,125 @@ public class PolicyHealthPage {
                         + "  done(out);"
                         + "})();";
 
-        for (int start = 0; start < urls.size(); start += batchSize) {
+        return runProbe(urls, batchSize, concurrency, script);
+    }
 
-            List<String> batch = urls.subList(
-                    start, Math.min(start + batchSize, urls.size()));
+    /**
+     * Runs a probe script over the addresses in bounded batches.
+     *
+     * Every limit here exists to keep one slow host from ending the run.
+     * The script is given a deadline it reports back within, the driver
+     * is given a longer one, and the whole call is wrapped, so the worst
+     * case is a batch marked unchecked rather than a failed test after
+     * the collection work is already done.
+     */
+    @SuppressWarnings("unchecked")
+    private Map<String, String> runProbe(List<String> urls, int batchSize,
+                                         int concurrency, String script) {
 
-            Object raw = ((JavascriptExecutor) driver)
-                    .executeAsyncScript(script, batch, concurrency);
+        Map<String, String> results = new LinkedHashMap<>();
 
-            if (raw == null) {
+        List<String> cleaned = new ArrayList<>();
 
-                continue;
+        for (String url : urls) {
+
+            // Addresses read out of the page arrive with stray line
+            // breaks and spaces around them. Left alone they are sent to
+            // the browser as written, fail to parse, and are reported as
+            // invalid when the document is fine.
+            if (url != null && !url.trim().isEmpty()) {
+
+                cleaned.add(url.trim());
             }
+        }
 
-            for (Map<String, Object> row : (List<Map<String, Object>>) raw) {
+        if (cleaned.isEmpty()) {
 
-                results.put(String.valueOf(row.get("u")),
-                        String.valueOf(row.get("why")));
+            return results;
+        }
+
+        // The driver's own limit has to sit under the HTTP read timeout
+        // of the client that talks to it, which is three minutes by
+        // default. Asking the driver to wait longer than the client will
+        // means the client gives up first, and the failure that reaches
+        // the test is an unexplained TimeoutException from the HTTP layer
+        // rather than a script timeout naming the script.
+        driver.manage().timeouts()
+                .scriptTimeout(Duration.ofMillis(DRIVER_SCRIPT_TIMEOUT_MS));
+
+        int size = Math.max(1, Math.min(batchSize, MAX_BATCH));
+
+        int waveSize = Math.max(1, concurrency);
+
+        for (int start = 0; start < cleaned.size(); start += size) {
+
+            List<String> batch = cleaned.subList(
+                    start, Math.min(start + size, cleaned.size()));
+
+            try {
+
+                Object raw = ((JavascriptExecutor) driver).executeAsyncScript(
+                        script, batch, waveSize, SCRIPT_DEADLINE_MS);
+
+                if (raw == null) {
+
+                    markUnchecked(results, batch);
+
+                    continue;
+                }
+
+                for (Map<String, Object> row
+                        : (List<Map<String, Object>>) raw) {
+
+                    results.put(String.valueOf(row.get("u")),
+                            String.valueOf(row.get("why")));
+                }
+
+            } catch (Exception e) {
+
+                // Losing a batch is a gap in the report. Losing the run
+                // throws away every policy already opened, which on this
+                // sweep is the better part of an hour.
+                System.out.println("   a batch of " + batch.size()
+                        + " addresses could not be checked : "
+                        + e.getClass().getSimpleName());
+
+                markUnchecked(results, batch);
+
+                recoverSession();
             }
         }
 
         return results;
+    }
+
+    private void markUnchecked(Map<String, String> results,
+                               List<String> batch) {
+
+        for (String url : batch) {
+
+            results.putIfAbsent(url, "could not be checked");
+        }
+    }
+
+    /**
+     * A script that was abandoned mid flight can leave the tab busy, and
+     * the batch after it then fails for a reason that has nothing to do
+     * with its own addresses. Reloading the listing gives the next batch
+     * a clean page to run against.
+     */
+    private void recoverSession() {
+
+        try {
+
+            driver.navigate().refresh();
+
+            waitForListingReady(30);
+
+        } catch (Exception ignored) {
+
+            // If the session is beyond saving the next batch will say so
+            // for itself, and it will be marked unchecked like this one.
+        }
     }
 }

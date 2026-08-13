@@ -26,7 +26,7 @@ import pom.PolicyHealthPage.PolicyRecord;
  * Writes the policy health sweep to a workbook.
  *
  * Problems are split by kind rather than listed together, because a
- * missing thumbnail, a missing document and an unreachable source link
+ * missing thumbnail and a missing document
  * are three different jobs for three different people.
  */
 public class PolicyHealthReporter {
@@ -39,6 +39,31 @@ public class PolicyHealthReporter {
     public static boolean isHealthy(String status) {
 
         return "ok".equals(status) || "reachable".equals(status);
+    }
+
+    /**
+     * Outcomes that mean the check did not happen, rather than that
+     * something is wrong.
+     *
+     * These are kept apart from problems on purpose. An address the
+     * sweep never got to is not a broken document, and counting it as
+     * one sends somebody to look at a file that is perfectly fine. It is
+     * also the one category worth re-running, so it needs to be visible
+     * rather than buried in a total.
+     */
+    public static boolean isUnknown(String status) {
+
+        return "could not be checked".equals(status)
+                || "not checked".equals(status);
+    }
+
+    /**
+     * Slow is reported separately from unreachable for the same reason.
+     * A host that answered late still answers.
+     */
+    public static boolean isSlow(String status) {
+
+        return "timed out".equals(status);
     }
 
     public static String write(List<PolicyRecord> records,
@@ -71,8 +96,7 @@ public class PolicyHealthReporter {
             writeProblems(workbook, "Document Problems", records,
                     "pdf", header, wrap);
 
-            writeProblems(workbook, "Source Link Problems", records,
-                    "link", header, wrap);
+            writeUnchecked(workbook, records, header, wrap);
 
             writeAll(workbook, records, header, wrap);
 
@@ -154,7 +178,11 @@ public class PolicyHealthReporter {
 
             String address = addressFor(record, kind);
 
-            if (isHealthy(status)) {
+            // Unchecked addresses are deliberately left out. They have
+            // their own sheet, and mixing them in here would make this
+            // sheet disagree with the count on the summary, which is the
+            // number somebody will quote in a mail.
+            if (isHealthy(status) || isUnknown(status)) {
 
                 continue;
             }
@@ -197,6 +225,90 @@ public class PolicyHealthReporter {
     }
 
     /**
+     * Addresses the sweep never got to, with the kind of check each was
+     * waiting for.
+     *
+     * This sheet is the re-run list. Everything on it is unknown rather
+     * than broken, so it is kept away from the problem sheets, but it
+     * still has to be visible, because a policy that is quietly never
+     * checked looks exactly like a policy that is fine.
+     */
+    private static void writeUnchecked(Workbook workbook,
+                                       List<PolicyRecord> records,
+                                       CellStyle header, CellStyle wrap) {
+
+        Sheet sheet = workbook.createSheet("Not Checked");
+
+        String[] columns = { "S.No", "Policy ID", "Policy Name",
+                "Listing Page", "What was not checked", "Reason",
+                "Address" };
+
+        Row head = sheet.createRow(0);
+
+        for (int i = 0; i < columns.length; i++) {
+
+            Cell cell = head.createCell(i);
+
+            cell.setCellValue(columns[i]);
+
+            cell.setCellStyle(header);
+        }
+
+        String[] kinds = { "thumbnail", "pdf" };
+
+        String[] titles = { "Thumbnail", "Document" };
+
+        int rowNum = 1;
+
+        for (PolicyRecord record : records) {
+
+            for (int k = 0; k < kinds.length; k++) {
+
+                String status = statusFor(record, kinds[k]);
+
+                if (!isUnknown(status)) {
+
+                    continue;
+                }
+
+                Row row = sheet.createRow(rowNum);
+
+                row.createCell(0).setCellValue(rowNum);
+                row.createCell(1).setCellValue(record.id);
+
+                Cell name = row.createCell(2);
+                name.setCellValue(record.name);
+                name.setCellStyle(wrap);
+
+                row.createCell(3).setCellValue(record.page);
+                row.createCell(4).setCellValue(titles[k]);
+                row.createCell(5).setCellValue(status);
+
+                String address = addressFor(record, kinds[k]);
+
+                Cell link = row.createCell(6);
+                link.setCellValue(address == null ? "" : address);
+                link.setCellStyle(wrap);
+
+                rowNum++;
+            }
+        }
+
+        sheet.setColumnWidth(0, 2000);
+        sheet.setColumnWidth(1, 4500);
+        sheet.setColumnWidth(2, 15000);
+        sheet.setColumnWidth(3, 3000);
+        sheet.setColumnWidth(4, 5500);
+        sheet.setColumnWidth(5, 6500);
+        sheet.setColumnWidth(6, 18000);
+
+        if (rowNum > 1) {
+
+            sheet.createFreezePane(0, 1);
+        }
+    }
+
+    /**
      * Every policy with all three results, so a healthy record can be
      * confirmed rather than inferred from its absence elsewhere.
      */
@@ -207,7 +319,7 @@ public class PolicyHealthReporter {
         Sheet sheet = workbook.createSheet("All Policies");
 
         String[] columns = { "S.No", "Policy ID", "Policy Name", "Page",
-                "Thumbnail", "Document", "Source Link" };
+                "Thumbnail", "Document" };
 
         Row head = sheet.createRow(0);
 
@@ -236,7 +348,6 @@ public class PolicyHealthReporter {
             row.createCell(3).setCellValue(record.page);
             row.createCell(4).setCellValue(record.thumbnailStatus);
             row.createCell(5).setCellValue(record.pdfStatus);
-            row.createCell(6).setCellValue(record.linkStatus);
 
             rowNum++;
         }
@@ -259,12 +370,7 @@ public class PolicyHealthReporter {
             return record.thumbnailStatus;
         }
 
-        if ("pdf".equals(kind)) {
-
-            return record.pdfStatus;
-        }
-
-        return record.linkStatus;
+        return record.pdfStatus;
     }
 
     private static String addressFor(PolicyRecord record, String kind) {
@@ -274,12 +380,7 @@ public class PolicyHealthReporter {
             return record.thumbnail;
         }
 
-        if ("pdf".equals(kind)) {
-
-            return record.pdfUrl;
-        }
-
-        return record.sourceLink;
+        return record.pdfUrl;
     }
 
     public static Map<String, Integer> countByStatus(
@@ -304,7 +405,28 @@ public class PolicyHealthReporter {
 
         for (PolicyRecord record : records) {
 
-            if (!isHealthy(statusFor(record, kind))) {
+            String status = statusFor(record, kind);
+
+            // An unchecked address is not evidence of a problem, and
+            // adding it to this number turns a partial sweep into an
+            // alarming one.
+            if (!isHealthy(status) && !isUnknown(status)) {
+
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    public static int countUnchecked(List<PolicyRecord> records,
+                                     String kind) {
+
+        int count = 0;
+
+        for (PolicyRecord record : records) {
+
+            if (isUnknown(statusFor(record, kind))) {
 
                 count++;
             }
